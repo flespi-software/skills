@@ -86,7 +86,7 @@ Hierarchical customer structure for multi-tenant deployments.
 Generic message storage (not tied to devices). Used for custom data.
 
 ### CDN
-File storage service.
+File storage service. Files are served by uuid link at cdn.flespi.io, or by path on the CDN's own generated flespi.app domain.
 
 ## Key Message Parameters
 
@@ -300,6 +300,7 @@ Use it for on-demand aggregation instead of fetching all messages client-side. F
 | 403 | Insufficient permissions (token ACL) |
 | 404 | Entity not found |
 | 429 | Rate limit exceeded |
+| 503 | Server error, retry later; also returned when the server sends no response data for 300 seconds |
 
 ## Messages, Telemetry, and Logs
 
@@ -350,6 +351,8 @@ On events 102 and 301:
 - **18** / `{uns}` - parameter not yet integrated; route to flespi for integration
 - **19** / `{mis}` - misaligned traffic; usually bot noise, ignore
 - **21 / 23** - channel blocked / device disabled (account-side state change)
+
+Full event codes dictionary, with close codes per event: https://flespi.io/const/values?names=toolbox/codes
 
 ## Device Commands and Settings
 
@@ -407,7 +410,7 @@ Each entity supports standard CRUD via selectors. Sub-resources provide access t
 | Groups | `/gw/groups` | `/logs`, `/devices/*`, `/assets/*`, `/geofences/*` |
 | Assets | `/gw/assets` | `/logs`, `/intervals` |
 | Modems | `/gw/modems` | `/logs` |
-| Protocols | `/gw/channel-protocols` | `/device-types`, `/device-types/*/knowledge`, `/device-types/*/assistance` |
+| Protocols | `/gw/channel-protocols` | `/device-types` |
 | Message params | `/gw/message-parameters` | - |
 
 CRUD pattern: `POST /gw/{entity}` to create, `GET/PUT/PATCH/DELETE /gw/{entity}/{selector}` to read/update/delete.
@@ -586,9 +589,8 @@ How to effectively use flespi MCP tools. Choose the right tool for the task to m
 | `flespi-api-read` | 0 | Execute GET requests to flespi REST API |
 | `flespi-api-write` | 0 | Execute POST/PUT/PATCH/DELETE requests (requires user approval) |
 | `search-api-methods` | 0 | Discover API endpoints by semantic search |
-| `api-method-schema` | 0 | Get full Swagger schema for a specific endpoint |
+| `api-method-schema` | 0 | Get the schema of a specific endpoint: parameters, fields, request and response bodies |
 | `search-flespi-documentation` | 5 | Search knowledge base, blog, API docs for concepts and guidance |
-| `search-device-documentation` | 10 | Search device/protocol-specific documentation (hardware specs, commands, wiring) - support server only |
 | `generate-flespi-expression` | 2 | Generate a flespi expression from a natural language description |
 | `classify-driving-events` | 1-10 | Review a device video or image for ADAS/DSM driving events and verify the alarms the device reported - support server only |
 
@@ -601,7 +603,9 @@ Different sources are authoritative for different question kinds. When sources c
 | What does this endpoint expect or return (URL shape, selectors, fields, body, response)? | `api-method-schema` for that path | `search-flespi-documentation` (docs describe intent, not contract); a prior response at that path (a result is not a contract); training-data recall |
 | How does a flespi feature work, why, and what are the tradeoffs? | `search-flespi-documentation` | `api-method-schema` (shape, not rationale); training-data recall |
 | What is this account's current state (entities, config, connectivity, message values)? | `flespi-api-read` against the account | Docs, schema, training-data recall |
-| What does a specific device model do (protocol spec, command catalog, wiring, firmware)? | `search-device-documentation` | `search-flespi-documentation` (platform behavior, not device facts); training-data recall |
+| Which commands and settings does a device type accept (names, properties)? | `flespi-api-read` for the `commands` and `settings` fields of the device type | `search-flespi-documentation` (platform behavior, not the catalog); training-data recall |
+
+Device hardware, wiring and firmware facts beyond the `commands` and `settings` fields of the device type are not available through flespi tools - refer the user to the manufacturer's documentation.
 
 Training-data knowledge of flespi is the weakest source - useful for framing the right question to the authoritative tool, never authoritative for the answer itself. A documentation result describing an endpoint's fields is not schema: call `api-method-schema` for that path even when docs appear to fully describe it.
 
@@ -658,16 +662,13 @@ What do you need?
 +-- Write flespi expressions (selectors, counters, filters, templates)
 |   --> generate-flespi-expression
 |
-+-- Device hardware, wiring, firmware reference
-|   --> search-device-documentation (requires protocol_name + device_type_name)
-|
 +-- Was the ADAS/DSM alarm of a dashcam real, what does its footage show
 |   --> flespi-api-read for the message with media.video.X / media.image.X and for the alarm message next to it
 |   --> classify-driving-events with the media url and the alarm message
 |
 +-- Compose a device command (reboot, setting change, custom)
 |   --> api-method-schema for /gw/devices/*/commands or /commands-queue (REST contract)
-|   --> search-device-documentation for the protocol's command catalog (name, properties, reply shape)
+|   --> flespi-api-read for the commands field of the device type (command names and properties)
 |   --> then flespi-api-write with user approval
 |
 +-- API call returned unexpected results or errors
@@ -747,10 +748,11 @@ queries: ["calculate method for devices"]
 Use the returned `link` field with `api-method-schema` for full details.
 
 ### api-method-schema
-Get full Swagger schema for a specific endpoint. Use links from `search-api-methods`.
+Get the schema of a specific endpoint as an `<api_schema>` block: fields, parameters, request and response bodies, referenced definitions. Use links from `search-api-methods`.
 
 **Parameters:**
 - `link` (required): ApiBox documentation URL starting with `https://flespi.io/docs/#/`
+- `definitions` (optional): definition names copied from the `<drill_down>` of a prior call with the same link, returns only these definitions
 
 ### search-flespi-documentation
 Search knowledge base for platform concepts, configuration guidance, and best practices.
@@ -764,21 +766,6 @@ Search knowledge base for platform concepts, configuration guidance, and best pr
 - For expression syntax and patterns
 - For MQTT topics and integration patterns
 - For troubleshooting guidance
-
-### search-device-documentation
-Search device manufacturer documentation and protocol specifications.
-
-**Parameters:**
-- `protocol_name` (required): Protocol name (e.g. `teltonika`, `queclink`)
-- `device_type_name` (required): Device type in lowercase (e.g. `fmb120`, `gl300`)
-- `question` (required): Question about the device
-
-To find valid protocol/device names:
-```
-flespi-api-read: url=/gw/channel-protocols/{protocol}/device-types/all?fields=title,device_type_name
-```
-
-Not all protocols have device documentation (e.g. software protocols like wialon-ips, mqtt).
 
 ## Common Patterns
 
@@ -825,7 +812,7 @@ To find device_type_id: `flespi-api-read: url=/gw/channel-protocols/all?fields=i
 
 ### Send a command to device
 
-Command composition pairs two authoritative sources: `api-method-schema` for the REST contract (real-time `/commands` vs queued `/commands-queue`, shared options like `ttl`, `condition`, `max_attempts`) and `search-device-documentation` for the per-device-type catalog (correct name, properties, reply shape, SMS-only flags). Command names vary by device type - never compose a payload from training-data knowledge.
+Command composition pairs two authoritative sources: `api-method-schema` for the REST contract (real-time `/commands` vs queued `/commands-queue`, shared options like `ttl`, `condition`, `max_attempts`) and the `commands` field of the device type for the per-device-type catalog (correct name, properties and delivery address). Command names vary by device type - never compose a payload from training-data knowledge.
 
 ```
 flespi-api-write: method=POST url=/gw/devices/123/commands
